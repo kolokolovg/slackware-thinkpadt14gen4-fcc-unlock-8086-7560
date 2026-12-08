@@ -1,0 +1,145 @@
+#!/bin/sh
+#
+# /etc/rc.d/rc.wwanfcc
+#
+# Unlock the Lenovo FCC lock on the Fibocom L860R+ (Intel XMM7560) before
+# NetworkManager starts and ModemManager powers the radio up.
+#
+# Why this exists:
+#   ModemManager runs the fcc-unlock.d dispatcher only after its MBIM
+#   "Radio State (ON)" request has failed with Busy, and it kills the
+#   dispatcher after 5 seconds.  On this platform the modem does not answer
+#   the first AT+GTFCCLOCKGEN within the dispatcher's read timeout while that
+#   radio transition is pending, so the dispatcher sees an empty reply and
+#   the modem stays disabled.
+#
+#   Running the same dispatcher here, before anything else has touched the
+#   modem, avoids both the 5 second limit and the Busy radio transition.
+#   This is the SysV equivalent of the systemd boot oneshot the upstream
+#   project ships; it does not need systemd.
+#
+# The dispatcher is still left installed as a fallback for resume and for
+# modem resets that happen while the system is already running.
+#
+# The AT and MBIM port names are discovered from /sys/class/wwan, so a kernel
+# update that renumbers the ports does not require editing this script.
+
+PATH=/sbin:/usr/sbin:/bin:/usr/bin
+TAG=wwan-fcc
+FCC=/etc/ModemManager/fcc-unlock.d/8086:7560
+
+log() {
+    echo "$TAG: $*"
+    command -v logger >/dev/null 2>&1 && logger -t "$TAG" -- "$*"
+}
+
+has_modem() {
+    for dev in /sys/bus/pci/devices/*; do
+        [ -e "$dev" ] || continue
+        [ "$(cat "$dev/vendor" 2>/dev/null)" = 0x8086 ] || continue
+        [ "$(cat "$dev/device" 2>/dev/null)" = 0x7560 ] || continue
+        return 0
+    done
+    return 1
+}
+
+# Sets AT_PORT, AT_PORT2 and MBIM_PORT from the wwan class devices.
+find_ports() {
+    AT_PORT=''
+    AT_PORT2=''
+    MBIM_PORT=''
+    for typefile in /sys/class/wwan/*/type; do
+        [ -e "$typefile" ] || continue
+        name="${typefile%/type}"
+        name="${name##*/}"
+        [ -e "/dev/$name" ] || continue
+        case "$(cat "$typefile" 2>/dev/null)" in
+            AT)
+                if [ -z "$AT_PORT" ]; then
+                    AT_PORT="$name"
+                elif [ -z "$AT_PORT2" ]; then
+                    AT_PORT2="$name"
+                fi
+                ;;
+            MBIM)
+                [ -n "$MBIM_PORT" ] || MBIM_PORT="$name"
+                ;;
+        esac
+    done
+    [ -n "$AT_PORT" ]
+}
+
+wait_for_ports() {
+    i=0
+    while [ "$i" -lt 40 ]; do
+        find_ports && return 0
+        sleep 0.5
+        i=$((i + 1))
+    done
+    return 1
+}
+
+unblock_wwan() {
+    command -v rfkill >/dev/null 2>&1 || return 0
+    rfkill unblock wwan 2>/dev/null || true
+
+    i=0
+    while [ "$i" -lt 20 ]; do
+        blocked=0
+        for d in /sys/class/rfkill/rfkill*; do
+            [ -e "$d" ] || continue
+            [ "$(cat "$d/type" 2>/dev/null)" = wwan ] || continue
+            [ "$(cat "$d/soft" 2>/dev/null)" = 0 ] || blocked=1
+            [ "$(cat "$d/hard" 2>/dev/null)" = 0 ] || blocked=1
+        done
+        [ "$blocked" = 0 ] && return 0
+        sleep 0.5
+        i=$((i + 1))
+    done
+    return 0
+}
+
+start() {
+    has_modem || return 0
+
+    if ! wait_for_ports; then
+        log "no AT port appeared; leaving the modem to ModemManager"
+        return 0
+    fi
+    [ -x "$FCC" ] || { log "$FCC is missing or not executable"; return 1; }
+
+    # thinkpad_acpi starts with the WWAN rfkill switch blocked; the radio
+    # cannot come up until userspace unblocks it.  NetworkManager would do
+    # this later, but by then ModemManager has already tried to power the
+    # modem and hit Busy.
+    unblock_wwan
+
+    # Let the firmware settle after the rfkill transition before the first
+    # AT command; a cold modem is slower than a warm one.
+    sleep 1
+
+    find_ports || return 0
+    ARGS="$AT_PORT"
+    [ -n "$AT_PORT2" ] && ARGS="$ARGS $AT_PORT2"
+    [ -n "$MBIM_PORT" ] && ARGS="$ARGS $MBIM_PORT"
+
+    n=1
+    while [ "$n" -le 3 ]; do
+        log "unlock attempt $n (AT=$AT_PORT${AT_PORT2:+,$AT_PORT2}${MBIM_PORT:+,$MBIM_PORT})"
+        if FCC_AT_TIMEOUT=6 "$FCC" dummy $ARGS; then
+            log "FCC unlock succeeded"
+            return 0
+        fi
+        n=$((n + 1))
+        sleep 2
+    done
+
+    log "FCC unlock failed after 3 attempts; ModemManager will try its dispatcher"
+    return 1
+}
+
+case "$1" in
+    start) start ;;
+    stop|restart|status) : ;;
+    *) echo "usage: $0 start" ;;
+esac
